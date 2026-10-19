@@ -83,6 +83,31 @@
       <path d="M22 24 L22 8 L29 11 L22 14" />
     </g></svg>`);
 
+  // light on / light off — a little bulb, rays out when on, dark when off.
+  const ICON_LIGHT_ON = icon(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+    <g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="16" cy="13" r="6" />
+      <path d="M13 22 L19 22 M14 26 L18 26" />
+      <path d="M16 2 L16 4.5 M27 13 L24.5 13 M7.5 13 L5 13 M23.8 5.2 L22 7 M8.2 5.2 L10 7" />
+    </g></svg>`);
+
+  const ICON_LIGHT_OFF = icon(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+    <g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="16" cy="13" r="6" stroke-dasharray="3 3" />
+      <path d="M13 22 L19 22 M14 26 L18 26" />
+    </g></svg>`);
+
+  // if / else — a stem that forks two ways (the decision), each arm
+  // ending in a little down-arrow.
+  const ICON_IF = icon(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+    <g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 5 L16 12" />
+      <path d="M16 12 Q16 18 9 18 L9 25" />
+      <path d="M16 12 Q16 18 23 18 L23 25" />
+      <path d="M6 22 L9 25 L12 22" />
+      <path d="M20 22 L23 25 L26 22" />
+    </g></svg>`);
+
   // take_off and land each come in TWO shapes:
   //   • take_off / land  — starter + terminator. Match the
   //     "one flight, one landing" feel of L1, L2, L4, L5, L7.
@@ -173,6 +198,40 @@
       tooltip: 'turn right by a quarter (90°)',
     },
     {
+      // Expression blocks (rose) — the LED ring. Work on the ground or in
+      // the air, so no flying guard; connectors both sides so they can sit
+      // anywhere in the chain (or inside a repeat for blinking).
+      type: 'led_on',
+      message0: '%1 light on %2',
+      args0: [
+        { type: 'field_image', src: ICON_LIGHT_ON, width: 22, height: 22, alt: 'light on' },
+        {
+          type: 'field_dropdown',
+          name: 'COLOR',
+          options: [
+            ['yellow', 'yellow'], ['red', 'red'], ['orange', 'orange'],
+            ['green', 'green'], ['blue', 'blue'], ['purple', 'purple'],
+            ['pink', 'pink'], ['white', 'white'],
+          ],
+        },
+      ],
+      previousStatement: null,
+      nextStatement: null,
+      style: 'expression_blocks',
+      tooltip: 'turn the drone’s light on in this colour',
+    },
+    {
+      type: 'led_off',
+      message0: '%1 light off',
+      args0: [
+        { type: 'field_image', src: ICON_LIGHT_OFF, width: 22, height: 22, alt: 'light off' },
+      ],
+      previousStatement: null,
+      nextStatement: null,
+      style: 'expression_blocks',
+      tooltip: 'turn the drone’s light off',
+    },
+    {
       // Standard repeat-N — number on the block, statement mouth for the
       // body. Mirrors Blockly's controls_repeat but styled in our marigold
       // logic colour and worded for a 5-yo.
@@ -232,6 +291,33 @@
       output: 'Boolean',
       style: 'sensor_blocks',
       tooltip: 'true once the drone has travelled this many units',
+    },
+    {
+      // First DECISION block: check a sensor condition once, right now —
+      // do the "do" blocks if it's true, the "else" blocks if it's false.
+      // The condition is a sage Boolean dropped into the slot (wall_ahead).
+      // Reskins Blockly's controls_if, worded for a 5-yo. Leaving the else
+      // body empty makes it a plain "if" (the JS/Python generators emit no
+      // else clause when ELSE is empty — see generator.js).
+      type: 'if_else',
+      message0: '%1 if %2',
+      args0: [
+        { type: 'field_image', src: ICON_IF, width: 22, height: 22, alt: 'if' },
+        { type: 'input_value', name: 'COND', check: 'Boolean' },
+      ],
+      message1: 'do %1',
+      args1: [
+        { type: 'input_statement', name: 'THEN' },
+      ],
+      message2: 'else %1',
+      args2: [
+        { type: 'input_statement', name: 'ELSE' },
+      ],
+      inputsInline: true,
+      previousStatement: null,
+      nextStatement: null,
+      style: 'logic_blocks',
+      tooltip: 'look right now: if the sensor is true do the first blocks, otherwise do the else blocks',
     },
     {
       type: 'land',

@@ -1044,6 +1044,27 @@ body[data-mode="sim"] .sim__chip--battery { display: none; }
   flex-direction: column;
   gap: 6px;
 }
+
+/* "take N of M" badge — bottom-left corner, shown only while a door level
+   plays its states in sequence (1/2 then 2/2). */
+.sim__take {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  z-index: 4;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--ink);
+  background: rgba(255, 251, 238, 0.92);
+  border: 1.5px solid var(--ink);
+  border-radius: 14px;
+  padding: 7px 13px 6px;
+  box-shadow: 0 2px 0 rgba(26,42,64,0.4);
+  pointer-events: none;
+}
+.sim__take[hidden] { display: none; }
 .sim__zoom-btn {
   width: 30px;
   height: 30px;
@@ -1135,6 +1156,22 @@ body[data-mode="sim"] .sim__chip--battery { display: none; }
    "fly until" slot rather than stacking in the chain. */
 .tile--sensor:not(.tile--sensor ~ .tile--sensor) { margin-top: 18px; }
 .tile--sensor:not(.tile--sensor ~ .tile--sensor)::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: -10px;
+  height: 0;
+  border-top: 2px dashed rgba(26, 42, 64, 0.4);
+}
+.tile--expression {
+  --tile-bg:    #C9486A; /* rose — matches the expression_blocks theme */
+  --tile-edge:  #8A2A47;
+}
+/* First expression tile: dashed divider — a new family (lights, later
+   sounds), distinct from the flight chain above. */
+.tile--expression:not(.tile--expression ~ .tile--expression) { margin-top: 18px; }
+.tile--expression:not(.tile--expression ~ .tile--expression)::after {
   content: "";
   position: absolute;
   left: 8px;

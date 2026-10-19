@@ -41,9 +41,23 @@
     return `drone.forward_until(lambda: ${cond})\n`;
   };
   py.forBlock['wall_ahead'] = () => ['drone.wall_ahead()', py.ORDER_FUNCTION_CALL];
+  // Expression blocks — the LED ring.
+  py.forBlock['led_on'] = (block) =>
+    `drone.led_on('${block.getFieldValue('COLOR')}')\n`;
+  py.forBlock['led_off'] = () => 'drone.led_off()\n';
   py.forBlock['gone_units'] = (block) => {
     const n = block.getFieldValue('UNITS');
     return [`drone.distance_gone() >= ${n}`, py.ORDER_RELATIONAL];
+  };
+  // Decision block: check the condition once, branch. An empty else body
+  // emits no else clause (so it reads as a plain "if").
+  py.forBlock['if_else'] = (block) => {
+    const cond = py.valueToCode(block, 'COND', py.ORDER_NONE) || 'False';
+    const thenBody = py.statementToCode(block, 'THEN') || (py.INDENT + 'pass\n');
+    const elseBody = py.statementToCode(block, 'ELSE');
+    let code = `if ${cond}:\n${thenBody}`;
+    if (elseBody.trim().length) code += `else:\n${elseBody}`;
+    return code;
   };
 
   // Tell the Python generator to emit a comment header
@@ -104,9 +118,25 @@
     return `await drone.forwardUntil(() => (${cond}));\n`;
   };
   js.forBlock['wall_ahead'] = () => ['drone.wallAhead()', js.ORDER_FUNCTION_CALL];
+  // Expression blocks (sim) — the LED ring glow on the canvas drone.
+  js.forBlock['led_on'] = (block) =>
+    `await drone.ledOn('${block.getFieldValue('COLOR')}');\n`;
+  js.forBlock['led_off'] = () => 'await drone.ledOff();\n';
   js.forBlock['gone_units'] = (block) => {
     const n = block.getFieldValue('UNITS');
     return [`drone.distanceGone() >= ${n}`, js.ORDER_RELATIONAL];
+  };
+  // Decision block (sim): evaluate the condition once and branch. An empty
+  // else body emits no else clause. (No mid-flight reset guard needed: the
+  // branch bodies are made of the same awaitable drone calls, which each
+  // bail on _gen change like every other block.)
+  js.forBlock['if_else'] = (block) => {
+    const cond = js.valueToCode(block, 'COND', js.ORDER_NONE) || 'false';
+    const thenBody = js.statementToCode(block, 'THEN');
+    const elseBody = js.statementToCode(block, 'ELSE');
+    let code = `if (${cond}) {\n${thenBody}}`;
+    if (elseBody.trim().length) code += ` else {\n${elseBody}}`;
+    return code + '\n';
   };
 
   // Inject a highlight call before every statement block. The kid sees

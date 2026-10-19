@@ -36,8 +36,9 @@
   // levels with a single landing zone use the plain take_off / land.
   const ALL_BLOCKS = [
     'take_off_loop', 'fly_forward', 'fly_up', 'fly_down',
-    'turn_left', 'turn_right', 'repeat_n',
+    'turn_left', 'turn_right', 'repeat_n', 'if_else',
     'fly_until', 'wall_ahead', 'gone_units', 'land_loop',
+    'led_on', 'led_off',
   ];
 
   window.LEVELS = [
@@ -495,6 +496,51 @@
         { kind: 'pebbles', x_cm:  30, y_cm: -245 },
       ],
       win: { type: 'pickup_then_land', pickup: [0, 1, 2, 3, 4, 5], zone: 6 },
+    },
+    {
+      // ───────── CHAPTER 4 — DECISIONS. L4.1: the if/else debut. ─────────
+      // Two doors, EXACTLY ONE open per run. One door straight ahead
+      // (north) with a pad behind it; one door to the right (east) with its
+      // own pad. The drone flies up to one block short of the north door
+      // and looks:
+      //   • north door OPEN  → fly straight through it to the north pad.
+      //   • north door CLOSED (sensed as a wall) → turn right and fly
+      //     through the east door (guaranteed open) to the east pad.
+      //
+      // The run harness flies the SAME program against BOTH door states and
+      // only counts it solved if BOTH reach a pad (see app.js door_takes +
+      // run loop). So a fixed route can't win: "always straight" crashes the
+      // shut north door; "always turn right" crashes the shut east door.
+      // Only reading the door — an if/else — works either way. Order the
+      // takes so the common "always straight" cheat ends on its crash.
+      //
+      //   Solve: take off → forward 2 → if wall ahead { turn right,
+      //          forward 2 } else { forward 2 } → land.
+      id: 13,
+      chapter: 4,
+      caption: "One door is open, one is shut — but which? Make the drone look, then choose!",
+      palette: ['take_off', 'fly_forward', 'turn_right', 'if_else', 'wall_ahead', 'land'],
+      home_x_frac: 0.34,   // start left of centre — the east route runs rightward
+      zones: [
+        // Doors: closed = solid + sensed as a wall; open = passable + invisible.
+        // The two walls run out to the grid lines and meet at the top-right
+        // corner (+30, -90): the north wall's right end joins the east wall's top.
+        { kind: 'door', doorId: 'north', x_cm:  0, y_cm: -90, w_cm: 60, h_cm: 14 }, // straight ahead (x: -30..+30)
+        { kind: 'door', doorId: 'east',  x_cm: 30, y_cm: -60, w_cm: 14, h_cm: 60 }, // to the right (y: -30..-90)
+        // A pad behind each door (land on EITHER — whichever is reachable).
+        { kind: 'target', x_cm:  0, y_cm: -120, w_cm: 36, h_cm: 36, color: 'green' }, // behind north
+        { kind: 'target', x_cm: 60, y_cm:  -60, w_cm: 36, h_cm: 36, color: 'green' }, // behind east
+      ],
+      decor: [
+        { kind: 'flower',  x_cm: -55, y_cm:  -90 },
+        { kind: 'pebbles', x_cm: -50, y_cm:  -20, s: 1.1 },
+      ],
+      // Exactly one door open per take; both takes must succeed.
+      door_takes: [
+        { open: ['north'] },   // straight works; turning right hits the shut east door
+        { open: ['east'] },    // straight hits the shut north door; turning right works
+      ],
+      win: { type: 'land_on_any_target' },
     },
     {
       id: 'sandbox',

@@ -14,11 +14,30 @@
 
 const PX_PER_CM = 3.2;             // base canvas scale at zoom 1.0
 const CM_PER_UNIT = 30;             // 1 unit (kid-facing) = 30 cm in the world
+
+// LED ring colours — 'r,g,b' strings for the glow gradient. Names match
+// the led_on block's dropdown and the bridge driver's LED_COLORS.
+const LED_COLORS = {
+  yellow: '240,169,59',
+  red:    '230,57,70',
+  orange: '244,140,66',
+  green:  '80,200,120',
+  blue:   '60,140,231',
+  purple: '155,93,229',
+  pink:   '233,102,160',
+  white:  '255,255,255',
+};
 const HOME_BOTTOM_INSET = 70;       // px from canvas bottom edge where the drone sits at home
 const ALTITUDE_PX_PER_CM = 52 / 90; // shared between drone-lift and obstacle perspective
 const DRONE_RADIUS_CM = 8;          // for collision — crash when the drone's edge meets the obstacle's edge
-const WALL_AHEAD_CM = 15;           // "wall ahead" trips ~half a unit before the wall face
 const SENSE_RANGE_CM = 30;          // the kid-facing sensor "sees" one block ahead
+const WALL_AHEAD_CM = 33;           // "wall ahead" trips when a wall is in that ~1-block
+                                    // range — matches the whisker, so "whisker touches a
+                                    // wall" == "wall ahead is true". Used by both the
+                                    // if-block (one instantaneous check) and fly-until
+                                    // (polled). fly-until's grid-aligned STOP comes from
+                                    // the ray-cast (see forwardUntil), not this trip, so
+                                    // widening it doesn't move where fly-until halts.
 const UNTIL_MAX_UNITS = 25;         // fly-until fails past this — never fly forever
 const BARRIER_LIFT_CM = 24;         // fixed slab lift for solid "can't fly over" barriers
 
@@ -108,6 +127,15 @@ class SimDrone {
     // Persists across the whole flight; cleared only on reset.
     this._pickedUpZones = new Set();
     this._untilStart = null;   // origin of the current fly-until (for distanceGone)
+    // Doors that are OPEN this run. A 'door' zone NOT in this set is CLOSED:
+    // it crashes on contact and reads as a wall to the sensor (open doors are
+    // inert/passable). The run harness sets this per take (see app.js); reset
+    // leaves whatever the level/harness last chose, so it survives a
+    // mid-flight reset within a take.
+    this._openDoors = this._openDoors || new Set();
+    // Preserve door mode across reset — the run harness sets the open-set
+    // (or idle) right BEFORE calling reset(), so reset must not clobber it.
+    this._doorsIdle = this._doorsIdle ?? true;
     // Face + crash theater. The face normally derives from `flying`
     // (neutral on the ground, happy in the air) so real-drone mode gets it
     // for free; events set an override (dizzy / confused / win) that
@@ -132,6 +160,9 @@ class SimDrone {
     this._leanTarget = 0;
     this._leanX = 0;
     this._leanV = 0;
+    // LED ring (expression blocks). Plain boolean — drawn as a warm glow
+    // in _drawDrone; real-drone mode mirrors it from bridge state.
+    this._ledOn = false;
     // Parcels — one little box per pickup zone. A pure visual layer over
     // _pickedUpZones (win logic untouched): each box WAITS on its zone,
     // is CARRIED on the string in collection order, gets DELIVERED into a
@@ -160,6 +191,24 @@ class SimDrone {
   // Set the current level. Stored so _draw can render zones.
   setLevel(level) {
     this._level = level;
+  }
+
+  // Which doors are OPEN this run (a Set of doorId). Closed doors crash +
+  // are sensed as walls; open doors are passable + invisible to the sensor.
+  // Setting an open-set means we're in a real take (not the idle preview).
+  setOpenDoors(ids) {
+    this._openDoors = new Set(ids || []);
+    this._doorsIdle = false;
+  }
+  // Idle preview between runs: every door is drawn HALF-open (a standard
+  // ajar door), so the kid sees "doors" before flying; the run harness then
+  // flips each one fully open or shut per take.
+  setDoorsIdle() {
+    this._doorsIdle = true;
+  }
+  _doorOpen(z) {
+    return z.kind === 'door' && !this._doorsIdle &&
+      this._openDoors && this._openDoors.has(z.doorId);
   }
 
   // Set the canvas zoom factor. 1.0 is the base scale; higher = bigger
@@ -263,6 +312,13 @@ class SimDrone {
       // altitude — touching its footprint is always a crash.
       if (z.kind === 'barrier') {
         this._crashFail("ouch — that wall is too tall to fly over!");
+        return true;
+      }
+      // A CLOSED door is solid at any altitude (like a barrier); an OPEN
+      // door is passable, so skip it.
+      if (z.kind === 'door') {
+        if (this._doorOpen(z)) continue;
+        this._crashFail("ouch — that door was shut! check the door first.");
         return true;
       }
       // Strict: at the wall's height (or below) → touches its top; at the
@@ -413,6 +469,26 @@ class SimDrone {
     if (this._trail.length > 2000) this._trail.shift();
   }
 
+  // ---- Expression blocks — the LED ring -------------------------------
+
+  // Instant state change + a short dwell so "light on / light off" inside
+  // a repeat reads as a visible blink (the real driver dwells the same
+  // way). The write happens BEFORE the await, so a mid-flight reset during
+  // the dwell leaks nothing — no gen-capture needed. Colour names match
+  // the block dropdown and the bridge driver's LED_COLORS map.
+  async ledOn(color = 'yellow') {
+    if (this._stopped || this._lastError) return;
+    this._ledOn = true;
+    this._ledColor = LED_COLORS[color] || LED_COLORS.yellow;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  async ledOff() {
+    if (this._stopped || this._lastError) return;
+    this._ledOn = false;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
   // ---- Reactive flight + sensors -------------------------------------
 
   // Distance (cm) the drone has travelled since the current fly-until
@@ -430,9 +506,10 @@ class SimDrone {
     const dx = Math.cos(this.heading), dy = Math.sin(this.heading);
     let best = Infinity;
     for (const z of this._level.zones) {
-      if (z.kind !== 'wall' && z.kind !== 'barrier') continue;
-      // Barriers block at any altitude; plain walls only while we're at
-      // or below their top.
+      const isClosedDoor = z.kind === 'door' && !this._doorOpen(z);
+      if (z.kind !== 'wall' && z.kind !== 'barrier' && !isClosedDoor) continue;
+      // Barriers + closed doors block at any altitude; plain walls only
+      // while we're at or below their top.
       if (z.kind === 'wall' && (z.over_height_cm ?? 30) < this.height) continue;
       const hw = (z.w_cm ?? 30) / 2, hh = (z.h_cm ?? 30) / 2;
       const t = rayBoxDistance(this.x_cm, this.y_cm, dx, dy,
@@ -522,10 +599,17 @@ class SimDrone {
             outcome = 'met'; resolve(); return;
           }
         }
-        // Stop as soon as the condition is met (checked before advancing).
+        // Poll the condition EVERY frame — always call it, both for its
+        // truth value and for its side effects (wallAhead stamps _senseAt so
+        // the whisker shows + the sound blips). But when there's a wall
+        // ahead (gridStop set) the gridStop above is the authority for WHERE
+        // we halt — so the trip is only honoured to STOP the leg when there's
+        // no gridStop (e.g. a "gone N" leg). This decouples the wall-ahead
+        // trip distance from fly-until's stop point, so widening WALL_AHEAD_CM
+        // can't make a sensed leg halt short of its grid line.
         let met = false;
         try { met = !!predicate(); } catch (_) { met = true; }
-        if (met) { outcome = 'met'; resolve(); return; }
+        if (met && gridStop === null) { outcome = 'met'; resolve(); return; }
         if (this.distanceGone() >= UNTIL_MAX_UNITS) { outcome = 'toofar'; resolve(); return; }
         const dt = Math.min(0.05, (now - last) / 1000); last = now;
         // Brake on approach: when we know where the leg will stop (a wall
@@ -955,6 +1039,8 @@ class SimDrone {
     // real crash zone). Each pass is ONE path so the overlapping rects of
     // a merged group don't double-darken; two passes fake the soft edge.
     const solid = this._level.zones.filter(z => z.kind === 'wall' || z.kind === 'barrier');
+    // Doors ground like walls too — shadow their flanks + corner fillers.
+    solid.push(...this._doorWallPieces());
     if (solid.length) {
       const zm = this._zoom;
       for (const pass of [{ inf: 3 * zm, a: 0.07 }, { inf: 0, a: 0.10 }]) {
@@ -1035,6 +1121,141 @@ class SimDrone {
     for (const bs of barrierGroups.values()) {
       this._drawWallGroup(ctx, bs, BARRIER_LIFT_CM);
     }
+    // Doors (kind 'door'): each is a small opening in a brick wall. Render
+    // ALL their wall flanks together as ONE merged group, so where two doors
+    // meet (e.g. the L corner in 4.1) the brick joins seamlessly — exactly
+    // like L8's grouped corner walls. The swinging leaves draw on top.
+    const doors = this._level.zones.filter(z => z.kind === 'door');
+    if (doors.length) {
+      this._drawWallGroup(ctx, this._doorWallPieces(), BARRIER_LIFT_CM);
+      for (const z of doors) this._drawDoorLeaf(ctx, z);
+    }
+  }
+
+  // The two wall segments that frame a door's opening, as barrier-shaped
+  // zone objects (cm coords). Shared by the door render (extruded 3D brick
+  // via _drawWallGroup) and the floor pass (ground shadow), so the door's
+  // wall looks and grounds exactly like the level's other walls.
+  _doorFlankZones(z) {
+    const wcm = z.w_cm ?? 30, hcm = z.h_cm ?? 30;
+    const horizontal = wcm >= hcm;
+    const span = horizontal ? wcm : hcm;
+    const opening = span * 0.42;            // the SMALL door gap (the moving part)
+    const flank = (span - opening) / 2;     // each side wall's length
+    const off = (opening + flank) / 2;      // flank centre offset from the door centre
+    const x = z.x_cm ?? 0, y = z.y_cm ?? 0;
+    const base = { kind: 'barrier' };
+    return horizontal
+      ? [
+          { ...base, x_cm: x - off, y_cm: y, w_cm: flank, h_cm: hcm },
+          { ...base, x_cm: x + off, y_cm: y, w_cm: flank, h_cm: hcm },
+        ]
+      : [
+          { ...base, x_cm: x, y_cm: y - off, w_cm: wcm, h_cm: flank },
+          { ...base, x_cm: x, y_cm: y + off, w_cm: wcm, h_cm: flank },
+        ];
+  }
+
+  // Where a horizontal door wall and a vertical one meet end-to-end, the two
+  // flank rects only reach each other's centre-line, leaving the OUTER corner
+  // unfilled. Return a filler block (sized to the two wall thicknesses) at
+  // each such junction so the corner reads as a solid right angle.
+  _doorCornerFillers(doors) {
+    const fillers = [];
+    const near = (a, b, tol) => Math.abs(a - b) <= tol;
+    const H = doors.filter(z => (z.w_cm ?? 30) >= (z.h_cm ?? 30)); // horizontal walls
+    const V = doors.filter(z => (z.w_cm ?? 30) <  (z.h_cm ?? 30)); // vertical walls
+    for (const h of H) {
+      const hx = h.x_cm ?? 0, hy = h.y_cm ?? 0, hw = h.w_cm ?? 30, hh = h.h_cm ?? 14;
+      for (const v of V) {
+        const vx = v.x_cm ?? 0, vy = v.y_cm ?? 0, vw = v.w_cm ?? 14, vh = v.h_cm ?? 30;
+        const cx = vx, cy = hy;                 // the two centre-lines cross here
+        const tol = Math.max(vw, hh);
+        const hEnds = near(cx, hx - hw / 2, tol) || near(cx, hx + hw / 2, tol);
+        const vEnds = near(cy, vy - vh / 2, tol) || near(cy, vy + vh / 2, tol);
+        if (hEnds && vEnds) {
+          fillers.push({ kind: 'barrier', x_cm: cx, y_cm: cy, w_cm: vw, h_cm: hh });
+        }
+      }
+    }
+    return fillers;
+  }
+
+  // All the brick pieces that make up the level's door walls — the framing
+  // flanks plus any corner fillers — as barrier-shaped zones. Shared by the
+  // door render (one merged group) and the floor pass (ground shadow).
+  _doorWallPieces() {
+    const doors = (this._level?.zones || []).filter(z => z.kind === 'door');
+    if (!doors.length) return [];
+    return [...doors.flatMap(z => this._doorFlankZones(z)), ...this._doorCornerFillers(doors)];
+  }
+
+  // A door's swinging leaf (the wall flanks are drawn separately, as one
+  // merged brick group — see _drawWalls — so adjacent doors share a seamless
+  // corner like L8's grouped walls). The leaf angle reads the state -- closed
+  // (across the opening), open (swung ~90 deg aside), or idle (~half-open, the
+  // preview). It swings open TOWARD the landing side (z.swing, else a sane
+  // default). A dashed arc traces the swing.
+  _drawDoorLeaf(ctx, z) {
+    const zz = this._zoom;
+    const liftPx = BARRIER_LIFT_CM * ALTITUDE_PX_PER_CM * zz;
+    const cx = this._pxX(z.x_cm ?? 0);
+    const cy  = this._pxY(z.y_cm ?? 0) - liftPx;  // lifted (standing) slab centre
+    const w = (z.w_cm ?? 30) * PX_PER_CM * zz;
+    const h = (z.h_cm ?? 30) * PX_PER_CM * zz;
+    const horizontal = w >= h;                   // wall spans x, blocks N/S travel
+    const span = horizontal ? w : h;             // wall length
+    const thick = horizontal ? h : w;            // wall thickness
+    const opening = span * 0.42;                 // the SMALL door gap (the moving part)
+    const ohalf = opening / 2;
+
+    // The little hinged leaf, drawn inside the opening.
+    // across-axis = along the wall (closed leaf); swing = toward the pad.
+    const ax = horizontal ? 1 : 0, ay = horizontal ? 0 : 1;
+    // default swing: a N/S door opens NORTH, an E/W door opens EAST — i.e.
+    // toward the landing side, away from the drone's approach. z.swing overrides.
+    const SW = { n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0] };
+    const sw = SW[z.swing] || (horizontal ? [0, -1] : [1, 0]);
+    const sx = sw[0], sy = sw[1];
+    const frac = this._doorsIdle ? 0.55 : (this._doorOpen(z) ? 1 : 0);
+    const theta = frac * (Math.PI / 2);
+    const hinge = { x: cx - ax * ohalf, y: cy - ay * ohalf };   // one edge of the opening
+    const lx = ax * Math.cos(theta) + sx * Math.sin(theta);
+    const ly = ay * Math.cos(theta) + sy * Math.sin(theta);
+    const tip = { x: hinge.x + lx * opening, y: hinge.y + ly * opening };
+
+    ctx.save();
+    // swing arc (the classic quarter-circle) within the opening
+    ctx.strokeStyle = 'rgba(26,42,64,0.30)';
+    ctx.lineWidth = 1.3 * zz;
+    ctx.setLineDash([3 * zz, 3 * zz]);
+    ctx.beginPath();
+    ctx.arc(hinge.x, hinge.y, opening,
+      Math.atan2(ay, ax), Math.atan2(sy, sx), Math.atan2(sy, sx) < Math.atan2(ay, ax));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // hinge pin
+    ctx.fillStyle = '#5C3A24';
+    ctx.beginPath();
+    ctx.arc(hinge.x, hinge.y, Math.max(2, 3 * zz), 0, Math.PI * 2);
+    ctx.fill();
+    // the leaf — a wooden slab from hinge to tip. Its width tracks the wall
+    // thickness so a SHUT door fills the opening (reads solid), and an open
+    // one is a chunky door slab swung aside.
+    const leafW = Math.max(6 * zz, thick * 0.72);
+    ctx.lineCap = 'butt';
+    ctx.strokeStyle = '#5C3A24';
+    ctx.lineWidth = leafW;
+    ctx.beginPath(); ctx.moveTo(hinge.x, hinge.y); ctx.lineTo(tip.x, tip.y); ctx.stroke();
+    ctx.strokeStyle = '#C68A46';
+    ctx.lineWidth = leafW * 0.55;
+    ctx.beginPath(); ctx.moveTo(hinge.x, hinge.y); ctx.lineTo(tip.x, tip.y); ctx.stroke();
+    // knob near the tip
+    ctx.fillStyle = '#3A2616';
+    ctx.beginPath();
+    ctx.arc(hinge.x + lx * opening * 0.84, hinge.y + ly * opening * 0.84, Math.max(1.8, 2.3 * zz), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
   }
 
   // Render a group of walls as one merged shape — used by L6's corridor
@@ -1495,6 +1716,21 @@ class SimDrone {
       ctx.scale(1 + 0.05 * this._leanX, 1 - 0.09 * this._leanX);
     }
 
+    // LED ring — a coloured glow under the body when the light is on
+    // (radial gradient, not ctx.filter — same Safari/cost rule as shadows).
+    if (this._ledOn) {
+      const rgb = this._ledColor || LED_COLORS.yellow;
+      const r = arm * 1.7;
+      const glow = ctx.createRadialGradient(0, 0, arm * 0.3, 0, 0, r);
+      glow.addColorStop(0, `rgba(${rgb}, 0.75)`);
+      glow.addColorStop(0.6, `rgba(${rgb}, 0.35)`);
+      glow.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.lineCap = 'round';
     ctx.lineWidth = 4 * scale;
     ctx.strokeStyle = '#1A2A40';
@@ -1880,3 +2116,5 @@ class SimDrone {
 }
 
 window.SimDrone = SimDrone;
+// Shared with bridge.js so real-drone state can mirror the LED colour.
+window.LED_COLORS = LED_COLORS;

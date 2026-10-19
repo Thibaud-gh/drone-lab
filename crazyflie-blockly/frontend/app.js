@@ -27,12 +27,16 @@
     { type: 'land_loop',     label: 'land',       iconKey: 'LAND' },
     // Reactive flight: keeps going until a condition is met.
     { type: 'fly_until',     label: 'fly until',  iconKey: 'UNTIL' },
-    // Marigold logic tile sits below the dotted divider — it WRAPS other
+    // Marigold logic tiles sit below the dotted divider — they WRAP other
     // blocks rather than living in the chain like the flight blocks do.
     { type: 'repeat_n',      label: 'repeat',     iconKey: 'REPEAT', hint: '3×', tileClass: 'tile--logic' },
-    // Sage sensor conditions — these PLUG INTO the "fly until" slot.
+    { type: 'if_else',       label: 'if',         iconKey: 'IF', tileClass: 'tile--logic' },
+    // Sage sensor conditions — these PLUG INTO the "fly until" / "if" slot.
     { type: 'wall_ahead',    label: 'wall',       iconKey: 'WALLAHEAD', tileClass: 'tile--sensor' },
     { type: 'gone_units',    label: 'gone',       iconKey: 'GONE', hint: '3×', tileClass: 'tile--sensor' },
+    // Rose expression blocks — the LED ring. Pure joy, zero physics.
+    { type: 'led_on',        label: 'light on',   iconKey: 'LIGHT_ON',  tileClass: 'tile--expression' },
+    { type: 'led_off',       label: 'light off',  iconKey: 'LIGHT_OFF', tileClass: 'tile--expression' },
   ];
 
   // Same SVG icons as on the blocks (white strokes on the orange tile).
@@ -48,6 +52,9 @@
     UNTIL:      `<svg viewBox="0 0 32 32" class="tile__icon"><g fill="none" stroke="#FFFBEE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16 L19 16"/><path d="M13 10 L19 16 L13 22"/><path d="M25 7 L25 25"/></g></svg>`,
     WALLAHEAD:  `<svg viewBox="0 0 32 32" class="tile__icon"><g fill="none" stroke="#FFFBEE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="11" width="20" height="14" rx="1.5"/><path d="M6 18 L26 18 M13 11 L13 18 M19 18 L19 25 M13 25 L13 18"/></g></svg>`,
     GONE:       `<svg viewBox="0 0 32 32" class="tile__icon"><g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 24 L22 24" stroke-dasharray="3 3.5"/><path d="M22 24 L22 8 L29 11 L22 14"/></g></svg>`,
+    IF:         `<svg viewBox="0 0 32 32" class="tile__icon"><g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 5 L16 12"/><path d="M16 12 Q16 18 9 18 L9 25"/><path d="M16 12 Q16 18 23 18 L23 25"/><path d="M6 22 L9 25 L12 22"/><path d="M20 22 L23 25 L26 22"/></g></svg>`,
+    LIGHT_ON:   `<svg viewBox="0 0 32 32" class="tile__icon"><g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="16" cy="13" r="6"/><path d="M13 22 L19 22 M14 26 L18 26"/><path d="M16 2 L16 4.5 M27 13 L24.5 13 M7.5 13 L5 13 M23.8 5.2 L22 7 M8.2 5.2 L10 7"/></g></svg>`,
+    LIGHT_OFF:  `<svg viewBox="0 0 32 32" class="tile__icon"><g fill="none" stroke="#FFFBEE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="16" cy="13" r="6" stroke-dasharray="3 3"/><path d="M13 22 L19 22 M14 26 L18 26"/></g></svg>`,
   };
 
   // ----- Blockly workspace (no toolbox — palette lives outside) ----------
@@ -511,6 +518,10 @@
     try { localStorage.setItem(LAST_LEVEL_KEY, String(id)); } catch (_) {}
     captionEl.textContent = lvl.caption;
     drone.setLevel(lvl);
+    // Idle door preview: every door drawn half-open (a standard ajar door),
+    // so the kid sees "doors" before flying. The run harness then closes one
+    // and opens the other per take.
+    drone.setDoorsIdle();
     drone.reset();
     setResetMode(false);
     applyPalette(lvl);
@@ -571,6 +582,14 @@
         return inX && inY
           ? { won: true }
           : { won: false, reason: 'you landed in the wrong area' };
+      }
+      case 'land_on_any_target': {
+        // Door levels: the reachable pad differs per take (it's behind
+        // whichever door is open), so a win is landing on ANY target zone.
+        const onPad = (level.zones || []).some(z => (z.kind ?? 'target') === 'target' &&
+          Math.abs(d.x_cm - (z.x_cm ?? 0)) <= (z.w_cm ?? 30) / 2 &&
+          Math.abs(d.y_cm - (z.y_cm ?? 0)) <= (z.h_cm ?? 30) / 2);
+        return onPad ? { won: true } : { won: false, reason: 'you landed in the wrong area' };
       }
       case 'pickup_then_land': {
         // `pickup` may be a single zone index OR an array of indices —
@@ -1128,54 +1147,90 @@
       return;
     }
 
-    drone.reset();
     setResetMode(true);   // flip immediately so the kid can abort any time
     snapshotRepeatCounts();  // restore these later, no matter how the run ends
-    const flightGen = drone._gen;
-    await wait(120);
+
+    // Compiles the generated JS into an async runner. Helpers injected:
+    //   flightGen      — sentinel so loops bail on mid-flight reset
+    //   highlightBlock — STATEMENT_PREFIX hook, lights the running block
+    //   setRepeatCount — repeat_n countdown
+    const makeRunner = () => new Function(
+      'drone', 'flightGen', 'highlightBlock', 'setRepeatCount',
+      `return (async () => {\n${code}\n})();`,
+    );
+
+    // Door levels run the SAME program against each door state (e.g. door A
+    // open, then door B open) and only count as solved if EVERY take reaches
+    // a pad — so luck and retries can't fake it; only reading the door works.
+    // Non-door levels are a single take ([null]). Each take animates fully.
+    const takes = (currentLevel.door_takes && currentLevel.door_takes.length)
+      ? currentLevel.door_takes
+      : [null];
+
+    const multi = takes.length > 1;
+    const takeBadge = document.getElementById('sim-take');
+    let overallWon = true;
+    let failReason = null;
+    let cancelled = false;
 
     try {
-      // Helpers injected into the generated wrapper:
-      //   flightGen        — sentinel so loops bail on mid-flight reset
-      //   highlightBlock   — wired in by STATEMENT_PREFIX, lights up the
-      //                      block currently being executed
-      //   setRepeatCount   — called by the repeat_n generator to tick the
-      //                      "N times" field down per iteration
-      const fn = new Function(
-        'drone', 'flightGen', 'highlightBlock', 'setRepeatCount',
-        `return (async () => {\n${code}\n})();`,
-      );
-      await fn(drone, flightGen, highlightBlock, setRepeatCount);
-      if (drone._gen !== flightGen) return;
-      if (drone._stopped) {
-        // stop button already set its own message.
-      } else {
-        const result = evaluateWin(drone, currentLevel);
-        // Win/lose now lives on the canvas stamp, not the status pill.
-        // Drop the pill back to neutral on a win (no stale "flying…"),
-        // keep the reason on the pill for a loss as a quiet secondary.
-        // (faces are set by showFlightFeedback, alongside the stamp)
-        if (result.won) {
-          drone._setStatus('ready when you are', 'idle');
-          markSolved(currentLevel.id);   // star on the level tab, persisted
-        } else {
-          drone._setStatus(result.reason, 'stopped');
+      for (let i = 0; i < takes.length; i++) {
+        const take = takes[i];
+        if (take) drone.setOpenDoors(take.open);   // closes one door, opens the other
+        drone.reset();               // bumps _gen; clears a prior take's crash
+        const gen = drone._gen;
+        // "1 / 2" badge so the kid follows which run is playing.
+        if (multi) { takeBadge.textContent = `${i + 1} / ${takes.length}`; takeBadge.hidden = false; }
+        await wait(i === 0 ? 120 : 250);  // brief settle so the new door state renders first
+        if (drone._gen !== gen) { cancelled = true; break; }
+
+        try {
+          await makeRunner()(drone, gen, highlightBlock, setRepeatCount);
+        } catch (err) {
+          console.error(err);
+          if (drone._gen !== gen) { cancelled = true; }
+          else { overallWon = false; failReason = "hmm — that didn't work. let's try again!"; }
+          break;
         }
-        showFlightFeedback(result);
+        if (drone._gen !== gen) { cancelled = true; break; }  // kid hit reset mid-take
+        if (drone._stopped)     { cancelled = true; break; }  // stop button (real-drone only)
+
+        const result = evaluateWin(drone, currentLevel);
+        if (!result.won) {
+          // ANY failed take stops the whole run, right where it happened —
+          // crash, "you didn't land!", wrong area, forgot a package, … The kid
+          // sees that take's own reason; we don't play the other door.
+          overallWon = false;
+          failReason = result.reason;
+          break;
+        }
+
+        // This take reached a pad. Pause, then try the other door.
+        if (i < takes.length - 1) {
+          await wait(700);
+          if (drone._gen !== gen) { cancelled = true; break; }  // reset during the pause
+        }
       }
-    } catch (err) {
-      console.error(err);
-      if (drone._gen === flightGen) {
-        const reason = "hmm — that didn't work. let's try again!";
-        drone._setStatus(reason, 'stopped');
-        showFlightFeedback({ won: false, reason });
+
+      if (multi) takeBadge.hidden = true;
+      if (cancelled) return;
+
+      if (overallWon) {
+        drone._setStatus('ready when you are', 'idle');
+        markSolved(currentLevel.id);          // star on the level tab, persisted
+        showFlightFeedback({ won: true });
+      } else {
+        // The failing take's own reason — exactly what went wrong, this run.
+        drone._setStatus(failReason, 'stopped');
+        showFlightFeedback({ won: false, reason: failReason });
       }
     } finally {
-      // If the flight ended in a failure, keep the block that was
-      // executing lit — in red, so "which block did it" is part of the
-      // feedback. It persists like the stamp and clears with the other
-      // per-flight visuals on reset (setResetMode(false) → endRunVisuals).
-      if (drone._gen === flightGen && drone._lastError && currentHighlightedBlock) {
+      document.getElementById('sim-take').hidden = true;   // belt-and-braces hide
+      // If the LAST take ended in a failure, keep the block that was
+      // executing lit in red ("which block did it"). Persists like the stamp,
+      // clears on reset / next edit. (For a multi-take loss whose failing
+      // take wasn't last, the live crash during that take already showed it.)
+      if (!cancelled && drone._lastError && currentHighlightedBlock) {
         highlightOverlay?.classList.add('is-culprit');
         restoreRepeatCounts();
       } else {

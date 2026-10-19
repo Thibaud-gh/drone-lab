@@ -436,14 +436,21 @@
       }
 
       // A container anchor swallows the next block: when the glowing block
-      // is a repeat (later: an if), the kid's next tap means "put this
-      // INSIDE it" — so connect at the end of its body, not after the
+      // is a repeat or an if/else, the kid's next tap means "put this INSIDE
+      // it" — so connect at the end of one of its bodies, not after the
       // chain. Once the new block anchors itself, follow-up taps keep
-      // chaining within the body.
+      // chaining within that body.
+      //
+      // For a multi-body container (if/else has THEN and ELSE), prefer the
+      // first EMPTY body: a fresh `if` fills `do`, and re-tapping the `if`
+      // block once `do` has content fills `else`. Falling back to the LAST
+      // body's end preserves single-body repeat exactly (re-tapping a full
+      // repeat still appends to its body).
       if (newBlk.previousConnection) {
-        const bodyInput = (anchor.inputList || []).find(isStatementInput);
-        if (bodyInput) {
-          moveBlockToEndOfInput(newBlk, bodyInput);
+        const bodies = (anchor.inputList || []).filter(isStatementInput);
+        if (bodies.length) {
+          const empty = bodies.find(inp => !inp.connection.targetBlock());
+          moveBlockToEndOfInput(newBlk, empty || bodies[bodies.length - 1]);
           return;
         }
       }
